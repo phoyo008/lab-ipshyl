@@ -115,11 +115,13 @@
 
                 const items = [
                     { key: 'google_sheets', label: 'Google Sheets' },
-                    { key: 'email',         label: 'Email' }
+                    { key: 'email',         label: 'Email' },
+                    { key: 'database',      label: 'Delivery history' }
                 ];
 
                 items.forEach(({ key, label }) => {
                     const r   = data.resultados[key];
+                    if (!r) return;
                     const div = document.createElement('div');
                     div.className = 'conn-item';
 
@@ -350,6 +352,8 @@
 
                 successes = data.sent_groups || [];
                 errors    = data.errors || [];
+                // Sent, but not recorded in the history: staff must know.
+                (data.warnings || []).forEach(w => errors.push({ error: w }));
 
                 if (!response.ok && !successes.length && !errors.length) {
                     errors.push({ error: data.error || 'Unknown error' });

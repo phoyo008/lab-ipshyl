@@ -11,7 +11,7 @@ Staff upload a lab result PDF through a simple web interface. The system automat
 3. **Previews the delivery** for staff confirmation before sending
 4. **Sends the PDF** as an email attachment via Gmail SMTP or Brevo API
 5. **Marks the delivery** as complete in Google Sheets
-6. **Logs everything** to a local SQLite database for audit
+6. **Logs everything** to the delivery history database (Supabase Postgres in production, SQLite locally) for audit
 
 Supports batch processing — multiple PDFs can be uploaded and sent at once.
 
@@ -50,7 +50,7 @@ Supports batch processing — multiple PDFs can be uploaded and sent at once.
 | PDF parsing | pdfplumber + regex |
 | Patient directory | Google Sheets via gspread |
 | Email delivery | Gmail SMTP or Brevo API |
-| Database | SQLite |
+| Database | Supabase Postgres (`DATABASE_URL`) or SQLite |
 | Auth | Session-based login |
 | Deployment | Gunicorn, Railway-ready |
 

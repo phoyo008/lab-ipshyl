@@ -8,7 +8,7 @@ Main flow:
   3. Patient email is looked up in Google Sheets by ID number
   4. The PDF is sent as an email attachment via Gmail/Brevo
   5. The ENVIADO column is marked as "Si" in Google Sheets
-  6. A record is saved to the local SQLite database
+  6. A record is saved to the delivery log (Supabase Postgres, or SQLite)
 """
 
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
@@ -22,7 +22,6 @@ import logging
 import os
 import re
 import uuid
-import sqlite3
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -33,6 +32,9 @@ import pdfplumber
 import gspread
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
+
+from db import Database
+from email_check import check_email
 
 load_dotenv()
 
@@ -45,7 +47,7 @@ logger = logging.getLogger('laboratorio-ipshyl')
 IS_PRODUCTION = os.getenv('FLASK_ENV') != 'development'
 
 # ==================== CONFIGURATION ====================
-# Pending sends are persisted in SQLite (table `pending_sends`) so that all
+# Pending sends are persisted in the database (table `pending_sends`) so that all
 # gunicorn workers share the same state. An in-memory dict would be invisible
 # across workers and cause random "Invalid or expired token" errors when
 # requests are load-balanced to a different process.
@@ -131,36 +133,25 @@ GOOGLE_SHEET_NAME      = os.getenv('GOOGLE_SHEET_NAME', 'Directorio_IPS')
 GOOGLE_WORKSHEET_NAME  = os.getenv('GOOGLE_WORKSHEET_NAME', 'Respuestas de formulario 1')
 CREDENTIALS_FILE       = 'clave.json'
 
-# SQLite database location.
+# Delivery log storage.
 #
-# On Railway (and most ephemeral container platforms) /tmp is WIPED on every
-# restart, redeploy, or scale event — which means the delivery history would
-# disappear. To persist reports across deploys, mount a Railway Volume (or any
-# persistent disk) and point DATABASE_PATH at a file on that mount, e.g.:
-#
-#     DATABASE_PATH=/data/reportes.db
-#
-# Local development still defaults to a repo-local file. The resolver below
-# falls back to /tmp with a loud warning if nothing is configured, so the app
-# keeps booting even when the volume is not set up yet.
-def _resolve_db_path() -> str:
-    explicit = os.getenv('DATABASE_PATH')
-    if explicit:
-        parent = os.path.dirname(explicit)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        return explicit
-    if os.getenv('FLASK_ENV') == 'development':
-        return 'reportes.db'
-    print(
-        "[WARNING] DATABASE_PATH is not set. Falling back to /tmp/reportes.db — "
-        "delivery history WILL BE LOST on restart. "
-        "Mount a Railway Volume at /data and set DATABASE_PATH=/data/reportes.db"
+# Production should set DATABASE_URL to the Supabase Postgres connection string
+# (use the pooler URI). Without it the app uses SQLite: DATABASE_PATH if set, a
+# repo-local file in development, or /tmp as a last resort. On Railway /tmp is
+# WIPED on every restart or redeploy, so the /tmp fallback loses the history.
+# See db.py.
+database = Database.from_env()
+if not database.is_durable:
+    logger.warning(
+        "Delivery history is stored in /tmp and WILL BE LOST on restart. "
+        "Set DATABASE_URL to the Supabase Postgres connection string."
     )
-    return '/tmp/reportes.db'
 
 
-DB_PATH = _resolve_db_path()
+def get_allowed_email_domains() -> set[str]:
+    """Extra domains to accept even if they resemble a common provider (comma-separated env)."""
+    raw = os.getenv('EMAIL_DOMAIN_ALLOWLIST', '')
+    return {d.strip().lower() for d in raw.split(',') if d.strip()}
 
 
 # ==================== AUTHENTICATION ====================
@@ -182,7 +173,7 @@ def login():
     if request.method == 'POST':
         ip = get_remote_address() or 'unknown'
 
-        # Lockout check — shared across workers via SQLite
+        # Lockout check — shared across workers via the database
         locked, minutes_left = is_ip_locked(ip)
         if locked:
             logger.warning("Login attempt from locked IP %s (%d min left)", ip, minutes_left)
@@ -219,61 +210,23 @@ def logout():
 
 # ==================== DATABASE ====================
 
-def init_db():
+def init_db() -> None:
     """Create tables if they do not exist. Called at startup."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute('''
-        CREATE TABLE IF NOT EXISTS envios (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            fecha_envio   TEXT NOT NULL,
-            nombre        TEXT,
-            documento     TEXT,
-            email         TEXT,
-            referencia    TEXT,
-            fecha_resultado TEXT,
-            estado        TEXT
-        )
-    ''')
-    # Pending sends — shared across gunicorn workers
-    conn.execute('''
-        CREATE TABLE IF NOT EXISTS pending_sends (
-            token       TEXT PRIMARY KEY,
-            filepath    TEXT NOT NULL,
-            nombre      TEXT,
-            documento   TEXT,
-            email       TEXT,
-            referencia  TEXT,
-            fecha       TEXT,
-            sheet_row   INTEGER,
-            created_at  TEXT NOT NULL
-        )
-    ''')
-    # Login attempts — shared lockout across workers
-    conn.execute('''
-        CREATE TABLE IF NOT EXISTS login_attempts (
-            ip            TEXT PRIMARY KEY,
-            failed_count  INTEGER NOT NULL DEFAULT 0,
-            locked_until  TEXT,
-            last_attempt  TEXT NOT NULL
-        )
-    ''')
-    conn.commit()
-    conn.close()
+    database.init_schema()
 
 
 # ==================== LOGIN LOCKOUT (H) ====================
 
 def is_ip_locked(ip: str) -> tuple[bool, int]:
-    """Return (locked, minutes_remaining). Shared across workers via SQLite."""
-    conn = sqlite3.connect(DB_PATH)
-    row = conn.execute(
-        'SELECT locked_until FROM login_attempts WHERE ip = ?', (ip,)
-    ).fetchone()
-    conn.close()
-    if not row or not row[0]:
+    """Return (locked, minutes_remaining). Shared across workers via the database."""
+    with database.connect() as conn:
+        row = conn.execute(
+            'SELECT locked_until FROM login_attempts WHERE ip = ?', (ip,)
+        ).fetchone()
+    if not row or not row['locked_until']:
         return False, 0
     try:
-        until = datetime.fromisoformat(row[0])
+        until = datetime.fromisoformat(row['locked_until'])
     except ValueError:
         return False, 0
     if until > datetime.now():
@@ -286,12 +239,16 @@ def record_failed_login(ip: str) -> int:
     """Increment failed count for ip. Lock the IP once threshold is reached.
     Returns the new failed count."""
     now = datetime.now().isoformat(timespec='seconds')
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    row = conn.execute(
-        'SELECT failed_count FROM login_attempts WHERE ip = ?', (ip,)
-    ).fetchone()
-    if row:
+    with database.connect() as conn:
+        row = conn.execute(
+            'SELECT failed_count FROM login_attempts WHERE ip = ?', (ip,)
+        ).fetchone()
+        if not row:
+            conn.execute(
+                'INSERT INTO login_attempts (ip, failed_count, locked_until, last_attempt) VALUES (?, 1, NULL, ?)',
+                (ip, now),
+            )
+            return 1
         new_count = row['failed_count'] + 1
         locked_until = None
         if new_count >= LOGIN_MAX_ATTEMPTS:
@@ -302,23 +259,13 @@ def record_failed_login(ip: str) -> int:
             'UPDATE login_attempts SET failed_count = ?, locked_until = ?, last_attempt = ? WHERE ip = ?',
             (new_count, locked_until, now, ip),
         )
-    else:
-        new_count = 1
-        conn.execute(
-            'INSERT INTO login_attempts (ip, failed_count, locked_until, last_attempt) VALUES (?, 1, NULL, ?)',
-            (ip, now),
-        )
-    conn.commit()
-    conn.close()
     return new_count
 
 
 def reset_login_attempts(ip: str) -> None:
     """Clear lockout state on successful login."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute('DELETE FROM login_attempts WHERE ip = ?', (ip,))
-    conn.commit()
-    conn.close()
+    with database.connect() as conn:
+        conn.execute('DELETE FROM login_attempts WHERE ip = ?', (ip,))
 
 
 def debug_required(f):
@@ -334,37 +281,34 @@ def debug_required(f):
 # ==================== PENDING SENDS (shared across workers) ====================
 
 def save_pending_send(token: str, data: dict) -> None:
-    """Persist a pending send to SQLite."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        '''INSERT INTO pending_sends
-           (token, filepath, nombre, documento, email, referencia, fecha, sheet_row, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-        (
-            token,
-            data['filepath'],
-            data.get('nombre'),
-            data.get('documento'),
-            data.get('email'),
-            data.get('referencia'),
-            data.get('fecha'),
-            data.get('sheet_row'),
-            datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-        ),
-    )
-    conn.commit()
-    conn.close()
+    """Persist a pending send."""
+    with database.connect() as conn:
+        conn.execute(
+            '''INSERT INTO pending_sends
+               (token, filepath, nombre, documento, email, referencia, fecha, sheet_row, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            (
+                token,
+                data['filepath'],
+                data.get('nombre'),
+                data.get('documento'),
+                data.get('email'),
+                data.get('referencia'),
+                data.get('fecha'),
+                data.get('sheet_row'),
+                datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            ),
+        )
 
 
 def pop_pending_send(token: str) -> dict | None:
-    """Fetch a pending send and remove it atomically. Returns None if not found."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    row = conn.execute('SELECT * FROM pending_sends WHERE token = ?', (token,)).fetchone()
-    if row:
-        conn.execute('DELETE FROM pending_sends WHERE token = ?', (token,))
-        conn.commit()
-    conn.close()
+    """
+    Fetch a pending send and remove it in one statement, so two simultaneous
+    confirmations of the same token cannot both send the email.
+    Returns None if not found.
+    """
+    with database.connect() as conn:
+        row = conn.execute('DELETE FROM pending_sends WHERE token = ? RETURNING *', (token,)).fetchone()
     return dict(row) if row else None
 
 
@@ -376,15 +320,12 @@ def delete_pending_send(token: str) -> dict | None:
 def cleanup_stale_pending_sends(max_minutes: int = 30) -> None:
     """Remove pending_sends rows older than max_minutes and delete their files."""
     cutoff = (datetime.now() - timedelta(minutes=max_minutes)).strftime('%Y-%m-%d %H:%M:%S')
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    stale = conn.execute(
-        'SELECT token, filepath FROM pending_sends WHERE created_at < ?',
-        (cutoff,),
-    ).fetchall()
-    conn.execute('DELETE FROM pending_sends WHERE created_at < ?', (cutoff,))
-    conn.commit()
-    conn.close()
+    with database.connect() as conn:
+        stale = conn.execute(
+            'SELECT token, filepath FROM pending_sends WHERE created_at < ?',
+            (cutoff,),
+        ).fetchall()
+        conn.execute('DELETE FROM pending_sends WHERE created_at < ?', (cutoff,))
     for r in stale:
         fp = r['filepath']
         if fp and os.path.exists(fp):
@@ -394,23 +335,26 @@ def cleanup_stale_pending_sends(max_minutes: int = 30) -> None:
                 pass
 
 
-def save_to_db(nombre, documento, email, referencia, fecha_resultado, estado):
+def save_to_db(nombre, documento, email, referencia, fecha_resultado, estado) -> bool:
     """
     Insert a record into the 'envios' table.
     The estado (status) field can be 'Enviado' (sent) or an error message like 'Error: ...'.
+
+    Returns False when the record could not be saved, so callers can tell the
+    user instead of the failure going unnoticed.
     """
     try:
-        conn = sqlite3.connect(DB_PATH)
-        conn.execute(
-            '''INSERT INTO envios (fecha_envio, nombre, documento, email, referencia, fecha_resultado, estado)
-               VALUES (?, ?, ?, ?, ?, ?, ?)''',
-            (datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-             nombre, documento, email, referencia, fecha_resultado, estado)
-        )
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"Error saving to DB: {e}")
+        with database.connect() as conn:
+            conn.execute(
+                '''INSERT INTO envios (fecha_envio, nombre, documento, email, referencia, fecha_resultado, estado)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                (datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                 nombre, documento, email, referencia, fecha_resultado, estado)
+            )
+        return True
+    except Exception:
+        logger.exception("Could not save delivery record (documento=%s, estado=%s)", documento, estado)
+        return False
 
 
 # ==================== HELPER FUNCTIONS ====================
@@ -790,9 +734,9 @@ def send_email(to_email: str, patient_name: str, items: list) -> bool:
         return False
 
 
-def log_error(patient_name, documento, error_msg):
-    """Log an error to the local database."""
-    save_to_db(patient_name, documento, '', 'N/A', 'N/A', f'Error: {error_msg}')
+def log_error(patient_name, documento, error_msg, email='') -> bool:
+    """Log an error to the delivery log, with the address involved when there is one."""
+    return save_to_db(patient_name, documento, email, 'N/A', 'N/A', f'Error: {error_msg}')
 
 
 # ==================== ROUTES ====================
@@ -808,13 +752,11 @@ def index():
 @login_required
 def reportes():
     """
-    History page: displays all delivery records from SQLite,
+    History page: displays all delivery records,
     ordered from most recent to oldest.
     """
-    conn   = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    envios = conn.execute('SELECT * FROM envios ORDER BY id DESC').fetchall()
-    conn.close()
+    with database.connect() as conn:
+        envios = conn.execute('SELECT * FROM envios ORDER BY id DESC').fetchall()
     return render_template('reportes.html', envios=envios)
 
 
@@ -878,10 +820,23 @@ def preview_pdf():
                     'documento': documento
                 }), 404
 
-        # Validate email format
-        if not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$', patient_email):
-            log_error(nombre, documento, f'Invalid email: {patient_email}')
-            return jsonify({'error': f'Invalid email: {patient_email}', 'nombre': nombre}), 400
+        # Validate the address before anything is sent. A mistyped provider
+        # (gmal.com) is accepted by the mail service and bounces later, so it
+        # has to be stopped here or it would be recorded as sent.
+        email_check = check_email(patient_email, get_allowed_email_domains())
+        if not email_check.ok:
+            log_message = (
+                f'Email looks mistyped (suggested {email_check.suggestion})'
+                if email_check.suggestion else 'Invalid email'
+            )
+            log_error(nombre, documento, log_message, email=patient_email)
+            return jsonify({
+                'error':      email_check.reason,
+                'nombre':     nombre,
+                'documento':  documento,
+                'email':      patient_email,
+                'suggestion': email_check.suggestion,
+            }), 400
 
         # Generate token and persist pending state (shared across workers)
         token = uuid.uuid4().hex
@@ -967,6 +922,7 @@ def confirm_send():
 
         sent_groups = []
         errors      = []
+        warnings    = []
         files_to_cleanup = [e['filepath'] for e in entries]
 
         for documento, group in groups.items():
@@ -988,9 +944,16 @@ def confirm_send():
             if ok:
                 if sheet_row:
                     mark_sent_in_sheet(sheet_row)
-                for g in group:
+                saved = [
                     save_to_db(g['nombre'], g['documento'], email,
                                g['referencia'], g['fecha'], 'Enviado')
+                    for g in group
+                ]
+                if not all(saved):
+                    warnings.append(
+                        f'The email to {email} was sent, but it could not be saved '
+                        'to the delivery history. Please report this.'
+                    )
                 sent_groups.append({
                     'nombre':      nombre,
                     'documento':   documento,
@@ -1000,7 +963,7 @@ def confirm_send():
                 })
             else:
                 for g in group:
-                    log_error(g['nombre'], g['documento'], 'Failed to send email')
+                    log_error(g['nombre'], g['documento'], 'Failed to send email', email=email)
                 errors.append({
                     'nombre':    nombre,
                     'documento': documento,
@@ -1022,6 +985,7 @@ def confirm_send():
             'success':      len(errors) == 0 and bool(sent_groups),
             'sent_groups':  sent_groups,
             'errors':       errors,
+            'warnings':     warnings,
             'missing_tokens': missing,
         }), status_code
 
@@ -1101,6 +1065,20 @@ def test_connection():
             results['email'] = {'ok': True, 'mensaje': f'Gmail SMTP connected as {SMTP_USER}'}
     except Exception as e:
         results['email'] = {'ok': False, 'mensaje': str(e)}
+
+    # Test the delivery log: reachable, and stored somewhere that survives restarts
+    try:
+        database.ping()
+        if database.is_durable:
+            results['database'] = {'ok': True, 'mensaje': f'Delivery history: {database.describe()}'}
+        else:
+            results['database'] = {
+                'ok': False,
+                'mensaje': 'Delivery history is in temporary storage and is lost on restart. Set DATABASE_URL.',
+            }
+    except Exception:
+        logger.exception("Delivery log check failed")
+        results['database'] = {'ok': False, 'mensaje': f'Cannot reach {database.describe()}'}
 
     all_ok = all(r['ok'] for r in results.values())
     return jsonify({'ok': all_ok, 'resultados': results}), 200 if all_ok else 500
